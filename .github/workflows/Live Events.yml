@@ -1,0 +1,250 @@
+
+name: Generate Live Events M3U Playlist
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-playlist:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Fetch JSON and Generate M3U
+        env:
+          JSON_URL: ${{ secrets.JSON_URL }}
+        run: |
+          python3 - << 'PYTHON'
+          import json
+          import os
+          import re
+          import sys
+          import urllib.request
+
+          JSON_URL = os.environ.get("JSON_URL", "").strip()
+          OUTPUT_FILE = "events.m3u"
+
+          if not JSON_URL:
+              sys.exit("ERROR: JSON_URL secret is missing.")
+
+          def clean(value):
+              return str(value or "").replace("\r", " ").replace("\n", " ").strip()
+
+          def get_clearkey(stream):
+              # Your JSON stores the ClearKey pair in the "api" field.
+              api = clean(stream.get("api"))
+
+              if not api:
+                  return None
+
+              # Expected format: 32-character KID:32-character KEY
+              match = re.fullmatch(
+                  r"([0-9a-fA-F]{32}):([0-9a-fA-F]{32})",
+                  api
+              )
+
+              if not match:
+                  return None
+
+              kid, key = match.groups()
+              return f"{kid.lower()}:{key.lower()}"
+
+          def parse_stream_url(raw_url):
+              parts = raw_url.split("|")
+              url = parts[0].strip()
+              headers = {}
+
+              for part in parts[1:]:
+                  for item in part.split("&"):
+                      if "=" not in item:
+                          continue
+
+                      name, value = item.split("=", 1)
+                      headers[name.strip().lower()] = value.strip().strip('"')
+
+              return url, headers
+
+          def safe_attribute(value):
+              return clean(value).replace('"', "'")
+
+          try:
+              request = urllib.request.Request(
+                  JSON_URL,
+                  headers={
+                      "User-Agent": "Mozilla/5.0"
+                  }
+              )
+
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  data = json.loads(response.read().decode("utf-8"))
+
+              matches = data.get("matches", [])
+
+              if not isinstance(matches, list):
+                  raise ValueError("Invalid JSON: matches must be a list.")
+
+              lines = ["#EXTM3U"]
+
+              total_streams = 0
+              clearkey_count = 0
+              no_key_count = 0
+              invalid_key_count = 0
+
+              for match in matches:
+
+                  group_title = safe_attribute(
+                      match.get("title") or "Live Events"
+                  )
+
+                  streams = match.get("streams") or []
+
+                  for stream in streams:
+
+                      channel_name = clean(
+                          stream.get("name") or "Live Stream"
+                      )
+
+                      raw_url = clean(stream.get("url"))
+
+                      if not raw_url.startswith(("http://", "https://")):
+                          continue
+
+                      stream_url, headers = parse_stream_url(raw_url)
+
+                      if not stream_url:
+                          continue
+
+                      if stream_url.endswith("?"):
+                          stream_url = stream_url[:-1]
+
+                      drm_key = get_clearkey(stream)
+
+                      lines.append(
+                          f'#EXTINF:-1 player-buffer="5" '
+                          f'group-title="{group_title}",{channel_name}'
+                      )
+
+                      # DASH ClearKey configuration
+                      if drm_key:
+                          lines.append(
+                              "#KODIPROP:inputstream=inputstream.adaptive"
+                          )
+                          lines.append(
+                              "#KODIPROP:inputstream.adaptive.manifest_type=mpd"
+                          )
+                          lines.append(
+                              "#KODIPROP:inputstream.adaptive.license_type=org.w3.clearkey"
+                          )
+                          lines.append(
+                              f"#KODIPROP:inputstream.adaptive.license_key={drm_key}"
+                          )
+
+                          clearkey_count += 1
+
+                      elif clean(stream.get("api")):
+                          invalid_key_count += 1
+
+                      else:
+                          no_key_count += 1
+
+                      # Preserve stream headers
+                      stream_headers = {}
+
+                      origin = headers.get("origin")
+                      referer = headers.get("referer") or headers.get("referrer")
+                      user_agent = headers.get("user-agent")
+
+                      if origin:
+                          stream_headers["Origin"] = origin
+
+                      if referer:
+                          stream_headers["Referer"] = referer
+
+                      if user_agent:
+                          stream_headers["User-Agent"] = user_agent
+
+                      for key, value in headers.items():
+                          if key not in (
+                              "origin",
+                              "referer",
+                              "referrer",
+                              "user-agent"
+                          ):
+                              stream_headers[key] = value
+
+                      if stream_headers:
+                          header_string = "&".join(
+                              f"{key}={value}"
+                              for key, value in stream_headers.items()
+                          )
+
+                          lines.append(
+                              "#KODIPROP:inputstream.adaptive.stream_headers="
+                              + header_string
+                          )
+
+                      if origin:
+                          lines.append(
+                              f"#EXTVLCOPT:http-origin={origin}"
+                          )
+
+                      if referer:
+                          lines.append(
+                              f"#EXTVLCOPT:http-referrer={referer}"
+                          )
+
+                      lines.append(stream_url)
+
+                      total_streams += 1
+
+              if total_streams == 0:
+                  sys.exit("ERROR: No valid streams found.")
+
+              with open(OUTPUT_FILE, "w", encoding="utf-8") as file:
+                  file.write("\n".join(lines) + "\n")
+
+              print("===================================")
+              print("LIVE EVENTS PLAYLIST GENERATED")
+              print("===================================")
+              print(f"Total matches: {len(matches)}")
+              print(f"Total streams: {total_streams}")
+              print(f"ClearKey streams: {clearkey_count}")
+              print(f"Streams without keys: {no_key_count}")
+              print(f"Invalid API key formats: {invalid_key_count}")
+              print(f"Output file: {OUTPUT_FILE}")
+              print("===================================")
+
+              if clearkey_count == 0:
+                  print("WARNING: No valid ClearKey pairs detected.")
+
+          except Exception as error:
+              print(f"ERROR: {error}", file=sys.stderr)
+              sys.exit(1)
+
+          PYTHON
+
+      - name: Commit and push updated playlist
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          git add events.m3u
+
+          if git diff --staged --quiet; then
+            echo "No changes to events.m3u"
+          else
+            git commit -m "Update live events playlist"
+            git push
+          fi
